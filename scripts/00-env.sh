@@ -22,10 +22,22 @@ export GCNV_LOCATION="${GCNV_LOCATION:-us-west1-a}"              # storage pool 
 export GCNV_STORAGE_POOL="${GCNV_STORAGE_POOL:-orasi-flex-unified-pool}"
 export ONTAP_SVM="${ONTAP_SVM:-gcnv-86a226126b1eb47-svm-01}"    # SVM that owns the volumes
 
-# Consistency Group name and the ONTAP volumes it spans (Oracle DATA + FRA).
+# Consistency Group name and the ONTAP volumes it spans (Oracle DATA + LOG).
 # Find volume names with:  gcloud netapp storage-pools execute ... "volume show"
 export ONTAP_CG_NAME="${ONTAP_CG_NAME:-cg_orcl_single}"
-ONTAP_CG_VOLUMES=( "orasi_primary_data1" "orasi_primary_fra1" )
+
+# --- Volume mapping (TR-4700 best practice: ISOLATE datafiles) -----------------
+# The volume-split snapshot/restore (32-volume-split-snapshot.sh, datafile-only
+# restore in 50) requires datafiles to live ALONE on the DATA volume(s), with the
+# control files, online redo, archive logs, flashback and spfile on the LOG
+# volume(s). This separation is what makes a datafile-only SnapRestore + roll
+# forward possible (keep current control/redo/archive, recover to the latest SCN).
+#   DATA volume(s) : datafiles (+ tempfiles) ONLY
+#   LOG  volume(s) : control files + online redo + archive logs + flashback + spfile
+ONTAP_DATA_VOLUMES=( "orasi_primary_data1" )
+ONTAP_LOG_VOLUMES=(  "orasi_primary_fra1"  )
+# The CG spans BOTH sets (whole-DB atomic snapshot/restore + SnapMirror grouping).
+ONTAP_CG_VOLUMES=( "${ONTAP_DATA_VOLUMES[@]}" "${ONTAP_LOG_VOLUMES[@]}" )
 
 # Snapshot naming inputs (environment / database / change reference).
 export SNAP_ENV="${SNAP_ENV:-prod}"
@@ -40,6 +52,22 @@ export DB_UNIQUE_NAME="${DB_UNIQUE_NAME:-ORCL}"
 export GRID_HOME="${GRID_HOME:-/u01/app/26.0.0/grid}"
 # ASM disk groups backed by the CG volumes (space-separated). Used on restore.
 export ASM_DISKGROUPS="${ASM_DISKGROUPS:-DATA FRA}"
+
+# Disk-group → volume-class mapping for the split model. The pre-flight check
+# (preflight_volume_mapping) asserts datafiles live ONLY on the DATA disk group(s)
+# and that control files / online redo / spfile live on the LOG disk group(s).
+#   ASM example : ORACLE_DATA_DISKGROUPS="DATA"  ORACLE_LOG_DISKGROUPS="FRA"
+#   non-ASM     : set ORACLE_STORAGE=fs and use the *_PATHS globs below instead.
+export ORACLE_DATA_DISKGROUPS="${ORACLE_DATA_DISKGROUPS:-DATA}"
+export ORACLE_LOG_DISKGROUPS="${ORACLE_LOG_DISKGROUPS:-FRA}"
+
+# Storage presentation: asm | fs  (fs = non-ASM on iSCSI/NVMe block + filesystem).
+# For non-ASM, datafiles must live under ORACLE_DATA_PATHS and control/redo/arch/
+# spfile under ORACLE_LOG_PATHS (space-separated mount-point prefixes), and those
+# filesystems must sit on the DATA / LOG block volumes respectively.
+export ORACLE_STORAGE="${ORACLE_STORAGE:-asm}"
+export ORACLE_DATA_PATHS="${ORACLE_DATA_PATHS:-/oradata}"
+export ORACLE_LOG_PATHS="${ORACLE_LOG_PATHS:-/oralog /orafra}"
 
 # -----------------------------------------------------------------------------
 # 3) ONTAP REST over the Google proxy  (do not edit below)
@@ -82,6 +110,157 @@ ontap_patch() { _ontap PATCH "$1" "$2";   }
 cg_uuid() {
   ontap_get "/application/consistency-groups?ontap_fields=uuid,name&max_records=1000" \
     | jq -r --arg n "$ONTAP_CG_NAME" '.body.records[]? | select(.name==$n) | .uuid' | head -n1
+}
+
+# -----------------------------------------------------------------------------
+# Volume-level snapshot helpers (for the split data/log snapshot workflow).
+# A CG snapshot is all-or-nothing across the whole CG; to snapshot the datafile
+# volume(s) and the log volume(s) at different points (begin/end backup bracket),
+# we use native per-volume snapshots, which coexist with the CG.
+# -----------------------------------------------------------------------------
+
+# Resolve a volume UUID by exact name (empty string if not found).
+vol_uuid() {
+  local name="$1"
+  ontap_get "/storage/volumes?name=${name}&ontap_fields=uuid,name&max_records=1000" \
+    | jq -r --arg n "$name" '.body.records[]? | select(.name==$n) | .uuid' | head -n1
+}
+
+# Create a snapshot on one volume:  vol_snapshot <volume_name> <snapshot_name>
+vol_snapshot() {
+  local vname="$1" sname="$2" vuuid body
+  vuuid="$(vol_uuid "$vname")"
+  [[ -n "${vuuid:-}" ]] || { echo "ERROR: volume '${vname}' not found on SVM '${ONTAP_SVM}'." >&2; return 1; }
+  body="$(jq -n --arg n "$sname" '{body: {name: $n, comment: "Oracle volume snapshot"}}')"
+  ontap_post "/storage/volumes/${vuuid}/snapshots" "$body" >/dev/null
+}
+
+# Create the same-named snapshot on every volume in a list:
+#   vol_snapshot_set <snapshot_name> vol1 [vol2 ...]
+vol_snapshot_set() {
+  local sname="$1"; shift
+  local v
+  for v in "$@"; do
+    echo "    snapshot volume ${v} -> ${sname}"
+    vol_snapshot "$v" "$sname"
+  done
+}
+
+# Revert one volume to a snapshot (SnapRestore):  vol_restore <volume_name> <snapshot_name>
+# REST: PATCH /storage/volumes/{uuid} with restore_to.snapshot.name (destructive).
+vol_restore() {
+  local vname="$1" sname="$2" vuuid body
+  vuuid="$(vol_uuid "$vname")"
+  [[ -n "${vuuid:-}" ]] || { echo "ERROR: volume '${vname}' not found." >&2; return 1; }
+  body="$(jq -n --arg n "$sname" '{body: {restore_to: {snapshot: {name: $n}}}}')"
+  ontap_patch "/storage/volumes/${vuuid}" "$body" >/dev/null
+}
+
+# Emit the raw snapshot list (JSON) for a volume.
+vol_snapshots_json() {
+  local vname="$1" vuuid
+  vuuid="$(vol_uuid "$vname")"
+  [[ -n "${vuuid:-}" ]] || return 1
+  ontap_get "/storage/volumes/${vuuid}/snapshots?ontap_fields=name,create_time&max_records=1000"
+}
+
+# -----------------------------------------------------------------------------
+# Pre-flight: assert the TR-4700 volume mapping actually holds, i.e. datafiles
+# live ONLY on the DATA disk group(s)/paths and control files + online redo +
+# spfile live ONLY on the LOG disk group(s)/paths. Fails LOUDLY otherwise, so a
+# split snapshot/restore is never taken against a non-compliant layout.
+# Returns 0 when compliant, non-zero (with diagnostics) when not.
+# -----------------------------------------------------------------------------
+preflight_volume_mapping() {
+  local files
+  files="$(sqlp 2>&1 <<'SQL'
+set pages 0 feedback off heading off verify off echo off lines 32767 trimspool on
+SELECT 'DATA:'||name   FROM v$datafile;
+SELECT 'TEMP:'||name   FROM v$tempfile;
+SELECT 'CTRL:'||name   FROM v$controlfile;
+SELECT 'REDO:'||member FROM v$logfile;
+SELECT 'SPFL:'||value  FROM v$parameter WHERE name='spfile' AND value IS NOT NULL;
+exit
+SQL
+)"
+  if printf '%s' "$files" | grep -qiE 'ORA-[0-9]|SP2-[0-9]|insufficient privileges'; then
+    echo "ERROR: could not enumerate DB files as SYSDBA. Run as the Oracle owner." >&2
+    printf '       %s\n' "$(printf '%s' "$files" | tr '\n' ' ' | sed 's/  */ /g')" >&2
+    return 1
+  fi
+
+  local rc=0 line tag path
+  if [[ "${ORACLE_STORAGE}" == "asm" ]]; then
+    local data_re log_re
+    data_re="\\+($(echo "$ORACLE_DATA_DISKGROUPS" | tr ' ' '|'))/"
+    log_re="\\+($(echo "$ORACLE_LOG_DISKGROUPS"  | tr ' ' '|'))/"
+    while IFS= read -r line; do
+      [[ "$line" == *:* ]] || continue
+      tag="${line%%:*}"; path="${line#*:}"
+      case "$tag" in
+        DATA|TEMP)  # datafiles/tempfiles MUST be on a DATA disk group
+          [[ "$path" =~ $data_re ]] || { echo "VIOLATION: ${tag} not on DATA disk group: ${path}" >&2; rc=1; } ;;
+        CTRL|REDO|SPFL)  # control/redo/spfile MUST be on a LOG disk group
+          [[ "$path" =~ $log_re ]] || { echo "VIOLATION: ${tag} not on LOG disk group: ${path}" >&2; rc=1; } ;;
+      esac
+    done <<<"$files"
+  else
+    local data_re log_re
+    data_re="^($(echo "$ORACLE_DATA_PATHS" | tr ' ' '|'))"
+    log_re="^($(echo "$ORACLE_LOG_PATHS"  | tr ' ' '|'))"
+    while IFS= read -r line; do
+      [[ "$line" == *:* ]] || continue
+      tag="${line%%:*}"; path="${line#*:}"
+      case "$tag" in
+        DATA|TEMP)
+          [[ "$path" =~ $data_re ]] || { echo "VIOLATION: ${tag} not under ORACLE_DATA_PATHS: ${path}" >&2; rc=1; } ;;
+        CTRL|REDO|SPFL)
+          [[ "$path" =~ $log_re ]] || { echo "VIOLATION: ${tag} not under ORACLE_LOG_PATHS: ${path}" >&2; rc=1; } ;;
+      esac
+    done <<<"$files"
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    echo "ERROR: volume mapping is NOT compliant (datafiles must be isolated on the DATA" >&2
+    echo "       volume; control/redo/spfile must be on the LOG volume). See the relocation" >&2
+    echo "       runbook in the README. Override with PREFLIGHT_SKIP=true at your own risk." >&2
+  fi
+  return "$rc"
+}
+
+# -----------------------------------------------------------------------------
+# Guard: refuse to run a RESTORE unless the caller can actually manage the
+# storage stack. In ASM mode that means the Grid/Oracle software owner (access
+# to crsctl / OLR / ADR); a SYSDBA-only user cannot dismount the disk groups,
+# so a revert would happen underneath a still-mounted ASM, leaving it reading
+# reverted disks. In non-ASM mode the revert needs root (umount/fsck/mount).
+# Detects the exact OLR/ADR permission failures seen with the wrong user and
+# aborts BEFORE any shutdown/revert. Returns non-zero (with guidance) on failure.
+# -----------------------------------------------------------------------------
+assert_storage_privileges() {
+  if [[ "${ORACLE_STORAGE}" == "asm" ]]; then
+    [[ -x "${GRID_HOME}/bin/crsctl" ]] || {
+      echo "ERROR: ${GRID_HOME}/bin/crsctl not found or not executable (check GRID_HOME)." >&2; return 1; }
+    local out
+    out="$("${GRID_HOME}/bin/crsctl" check has 2>&1 || true)"
+    # CRS-4639 (stack simply down) is fine — the restore will start it. We only
+    # block on privilege/OLR/ADR errors.
+    if grep -qiE 'PROCL-00042|olr\.loc|Permission denied|DIA-4980|CRS-4046|CLSD' <<<"$out"; then
+      echo "ERROR: user '$(id -un)' cannot manage Oracle Restart (HAS/ASM)." >&2
+      echo "       crsctl reported a privilege/OLR/ADR error:" >&2
+      printf '       %s\n' "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-280)" >&2
+      echo "       Restores manage ASM disk groups — run as the Grid/Oracle software owner:" >&2
+      echo "           sudo su - oracle      # then re-run this script" >&2
+      return 1
+    fi
+  else
+    if [[ "$(id -u)" -ne 0 ]]; then
+      echo "ERROR: a non-ASM restore must unmount/fsck/mount the volume filesystems," >&2
+      echo "       which requires root. Re-run as root (or via sudo)." >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # Run SQL*Plus as SYSDBA, resolving ORACLE_HOME from /etc/oratab. Reads SQL on stdin.

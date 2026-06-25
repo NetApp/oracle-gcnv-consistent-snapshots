@@ -96,5 +96,5 @@ echo
 echo "SUCCESS"
 echo "  Snapshot         : ${SNAP_NAME}"
 echo "  Consistency type : application"
-echo "  Post-snapshot SCN: ${post_scn}"
+echo "  Reference SCN    : ${post_scn}  (informational recoverability marker; NOT a restore check)"
 echo "  Consistency group: ${ONTAP_CG_NAME} (uuid=${uuid})"
