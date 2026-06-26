@@ -420,10 +420,10 @@ Snapshots are the heart of the playbook — but **before you run anything, decid
 | If your recovery goal is…                                                                  | Take this snapshot                                   | Script                            | …and later restore with                                            |
 | ------------------------------------------------------------------------------------------ | ---------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------ |
 | **Whole-DB point-in-time** — gold image, clone, DR, "rewind the *entire* DB to that instant" | **Whole-CG** (one atomic snapshot of DATA **+** FRA) | `30-app-consistent-snapshot.sh`   | `50 … whole`                                                       |
-| **Strict RPO** \* — fix datafile corruption / a logical error while keeping the live logs    | **Volume-split** (separate DATA & LOG snapshots)     | `32-volume-split-snapshot.sh`     | `50 … datafiles` (roll-forward) **or** `50 … split` (point-in-time) |
+| **Zero-RPO recovery** \* — fix datafile corruption / a logical error while keeping the live logs | **Volume-split** (separate DATA & LOG snapshots)     | `32-volume-split-snapshot.sh`     | `50 … datafiles` (roll-forward) **or** `50 … split` (point-in-time) |
 | **Non-prod clone / DR drill** — no Oracle quiesce needed                                     | **Crash-consistent**                                 | `35-crash-consistent-snapshot.sh` | `50 … whole`                                                       |
 
-> **\* Strict RPO depends on your snapshot policy & intervals.** Your worst-case data loss is bounded by how often you snapshot. The `datafiles` roll-forward replays the *live* logs on the intact LOG volume up to the latest SCN (effectively zero loss when those logs survive); but if the LOG volume is also lost you fall back to the most recent snapshot — so a **tighter snapshot cadence = tighter RPO**.
+> **\* RPO under normal conditions is effectively zero.** The `datafiles` restore reverts **only** the datafile volume and rolls **forward** using the **current** archive + online redo — still live on the intact LOG volume — up to the last commit, so **no committed transaction is lost, independent of snapshot frequency**. Snapshot cadence only bounds RPO in the **degraded** case where those logs are themselves unavailable (e.g. the LOG volume is lost), when recovery falls back to the most recent snapshot.
 
 > **The one rule to remember:** the restore scope must **match the snapshot you took**. A **`30` (CG) snapshot can only be restored `whole`.** Only a **`32` (volume-split) snapshot** unlocks the `datafiles` roll-forward and `split` scopes — you **cannot** do a datafile-only roll-forward from a `30` snapshot, because a CG snapshot captures DATA and LOG as one inseparable atomic image. See [Two snapshot models](#two-snapshot-models-whole-cg-vs-volume-split) for the why.
 
@@ -510,7 +510,7 @@ SNAP_ENV=prod SNAP_DB_NAME=ORCL SNAP_CHANGE_ID=chg1234 ./30-app-consistent-snaps
 
 ### Option B — Volume-split application-consistent snapshot (`32`)
 
-Use this when you want the **datafile-only roll-forward** (strict RPO \*). Instead of one atomic CG snapshot, it takes **two native per-volume snapshots** — the datafile volume *inside* the begin/end-backup bracket, then the log volume *separately* — following the classic NetApp/Oracle hot-backup sequence:
+Use this when you want the **datafile-only roll-forward** (zero RPO under normal conditions \*). Instead of one atomic CG snapshot, it takes **two native per-volume snapshots** — the datafile volume *inside* the begin/end-backup bracket, then the log volume *separately* — following the classic NetApp/Oracle hot-backup sequence:
 
 ```
 1. ALTER DATABASE BEGIN BACKUP            (freeze datafile headers; DB stays open)
@@ -529,7 +529,7 @@ SNAP_ENV=prod SNAP_DB_NAME=ORCL SNAP_CHANGE_ID=chg1234 ./32-volume-split-snapsho
 
 This produces a single `<ENV>_<DB>_split_<timestamp>_<CHANGE_ID>` snapshot **name shared by both** the DATA and LOG volumes (visible under each volume in `40-list-snapshots.sh`, not as a CG snapshot). Restore later with **one of two scopes**:
 
-- **`datafiles`** — revert **only** the DATA volume, keep the live control/redo/archive on the LOG volume, and roll **forward** to the latest SCN (strict RPO \* — bounded by your snapshot policy & intervals): `./50-restore-from-snapshot.sh latest datafiles`
+- **`datafiles`** — revert **only** the DATA volume, keep the live control/redo/archive on the LOG volume, and roll **forward** to the latest SCN (RPO ≈ 0 under normal conditions \* — replays the live logs up to the last commit): `./50-restore-from-snapshot.sh latest datafiles`
 - **`split`** — revert **both** volumes to that volume-snapshot point (whole point-in-time at the volume level): `./50-restore-from-snapshot.sh latest split`
 
 The full script is in [`scripts/32-volume-split-snapshot.sh`](./scripts/32-volume-split-snapshot.sh).
@@ -615,7 +615,7 @@ The script mirrors a safe operational runbook:
 ./50-restore-from-snapshot.sh latest whole
 ./50-restore-from-snapshot.sh prod_ORCL_appcons_20260619_142530_chg1234 whole
 
-# Datafile-only roll-forward (strict RPO, bounded by snapshot policy/intervals) from a volume-split (32) snapshot,
+# Datafile-only roll-forward (RPO ~0 under normal conditions — replays live logs to the last commit) from a volume-split (32) snapshot,
 # with an added RMAN block-integrity check:
 VALIDATE=true ./50-restore-from-snapshot.sh latest datafiles
 ```
@@ -664,7 +664,7 @@ Ending in `OVERALL: PASS`.
 
 | SLA dimension    | How this playbook delivers                                                                                                                                                                                                      |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **RPO**          | Snapshot as frequently as your change rate demands — ONTAP snapshots are near-instant and space-efficient (redirect-on-write), so a cadence of minutes is practical. Each app-consistent snapshot is independently recoverable. |
+| **RPO**          | A datafile-only restore (`50 … datafiles`) rolls **forward** through the current archive + online redo on the intact LOG volume to the last commit, so **RPO under normal conditions is effectively zero** — independent of snapshot frequency. Snapshot cadence only bounds RPO in the degraded case where the logs themselves are lost. |
 | **RTO**          | A CG revert is a metadata operation — the array does not copy data back. Recovery time is dominated by the Oracle stack bounce + media recovery of a small amount of redo, typically **minutes**.                               |
 | **Consistency**  | The Consistency Group guarantees **write-order consistency** across `+DATA` and `+FRA` in a single atomic snapshot — no torn, cross-volume images.                                                                              |
 | **Auditability** | Self-describing snapshot names (env/db/type/timestamp/change-id) plus a captured SCN per snapshot give a clean recovery and compliance trail.                                                                                   |
