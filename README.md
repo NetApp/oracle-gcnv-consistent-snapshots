@@ -1,6 +1,7 @@
 # Application-Consistent Snapshots for Oracle on GCNV (ONTAP mode) — Setup & Runbook
 
-Execution guide to **snapshot, verify, and restore** an Oracle single-instance database on **Google Cloud NetApp Volumes (GCNV) in ONTAP mode**, using NetApp **Consistency Groups**. Standalone scripts live in [`scripts/`](./scripts) — only `bash`, `curl`, `jq`, `gcloud`, and SQL*Plus are required (no git clone, no Ansible).
+Execution guide to **snapshot, verify, and restore** an Oracle single-instance database on **Google Cloud NetApp Volumes (GCNV) in ONTAP mode**, using NetApp **Consistency Groups**. Standalone scripts live in [`scripts/`](./scripts) — only `bash`, `curl`, `jq`, `gcloud`, and SQL*Plus are required.
+Use this sample scripts to test in non-production environment first for adoption.
 
 - **Scope:** Oracle single-instance (CDB/PDB or non-CDB) on **ASM** (`+DATA`/`+FRA`) over iSCSI or NVMe/TCP, Linux hosts.
 - **Out of scope:** RAC / Data Guard failover orchestration, GCNV **DEFAULT-mode** pools (CGs need ONTAP mode), RMAN/streaming backups.
@@ -101,19 +102,21 @@ Proxy conventions used by the scripts: field selection uses `ontap_fields=` (not
 
 ```
  one-time  ┌──────────────────────────────────────────────────────────┐
-           │ 00-env.sh        set GCP/SVM/CG identifiers (edit once)    │
-           │ 10-ensure-cg.sh  create the Consistency Group (DATA+FRA)   │
+           │ 00-env.sh        set GCP/SVM/CG identifiers (edit once)  │
+           │ 10-ensure-cg.sh  create the Consistency Group (DATA+FRA) │
            └──────────────────────────────────────────────────────────┘
                                      │
  backup    ┌──────────────────────────────────────────────────────────┐
- CHOOSE    │ 30 whole-CG (atomic)   │ 32 volume-split   │ 35 crash      │
+ CHOOSE    │ 30 whole-CG (atomic)   │ 32 volume-split   │ 35 crash    │
  A MODEL   └──────────────────────────────────────────────────────────┘
                                      │
- verify    │ 20-verify-cg.sh   /   40-list-snapshots.sh                 │
+           ┌──────────────────────────────────────────────────────────┐
+ verify    │ 20-verify-cg.sh   /   40-list-snapshots.sh               │
+           └──────────────────────────────────────────────────────────┘
                                      │
  recover   ┌──────────────────────────────────────────────────────────┐
- SCOPE =   │ 50-restore-from-snapshot.sh [name|latest] [scope]          │
- MODEL     │   30/35 → whole      32 → datafiles | split                │
+ SCOPE =   │ 50-restore-from-snapshot.sh [name|latest] [scope]        │
+ MODEL     │   30/35 → whole      32 → datafiles | split              │
            └──────────────────────────────────────────────────────────┘
 ```
 
@@ -323,3 +326,8 @@ Verify any time: `VERIFY_LAYOUT=true ./20-verify-consistency-group.sh`. Snapshot
 | [`40-list-snapshots.sh`](./scripts/40-list-snapshots.sh) | List CG **and** per-volume snapshots |
 | [`50-restore-from-snapshot.sh`](./scripts/50-restore-from-snapshot.sh) | Restore + recover + validate (`whole`/`datafiles`/`split`); `VALIDATE=true` adds RMAN block check |
 | [`91-prove-datafile-rpo.sh`](./scripts/91-prove-datafile-rpo.sh) | **Test/validation only** — proof harness for datafile-only RPO (PASS/FAIL). Production recovery uses `50`. |
+
+## The fine print
+As with any automation that interacts with database and storage infrastructure, validate these scripts in a non-production environment and ensure they align with your organization's backup, recovery, and operational requirements before production use.
+This product is **[licensed](https://github.com/NetApp/oracle-gcnv-consistent-snapshots/blob/main/LICENSE.txt)** under the Apache 2 license. This is not an officially supported NetApp project
+
