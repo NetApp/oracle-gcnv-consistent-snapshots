@@ -17,10 +17,10 @@ set -euo pipefail
 # -----------------------------------------------------------------------------
 # 1) GCNV (ONTAP-mode) target  —  EDIT THESE FOR YOUR ENVIRONMENT
 # -----------------------------------------------------------------------------
-export GCNV_PROJECT_ID="${GCNV_PROJECT_ID:-gcp-nv-1p-demos}"     # GCP project owning the pool
+export GCNV_PROJECT_ID="${GCNV_PROJECT_ID:-demos}"     # GCP project owning the pool
 export GCNV_LOCATION="${GCNV_LOCATION:-us-west1-a}"              # storage pool zone
-export GCNV_STORAGE_POOL="${GCNV_STORAGE_POOL:-orasi-flex-unified-pool}"
-export ONTAP_SVM="${ONTAP_SVM:-gcnv-86a226126b1eb47-svm-01}"    # SVM that owns the volumes
+export GCNV_STORAGE_POOL="${GCNV_STORAGE_POOL:-orasi-flex-pool}"
+export ONTAP_SVM="${ONTAP_SVM:-gcnv-1-svm-01}"    # SVM that owns the volumes
 
 # Consistency Group name and the ONTAP volumes it spans (Oracle DATA + LOG).
 # Find volume names with:  gcloud netapp storage-pools execute ... "volume show"
