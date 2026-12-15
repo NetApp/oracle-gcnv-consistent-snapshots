@@ -11,16 +11,15 @@
 #     • Create a new host group  (select initiators)
 #     • Add a new host           (iSCSI; select/add initiators)
 #
-# Why this exists (Pure vs NetApp):
-#   Pure refreshes overwrite snapshot content onto the *same* LUN identity, so
-#   hosts skip rescan / device create-delete. NetApp's equivalent for an
-#   already-mapped clone LUN is PATCH /storage/luns/{uuid} with clone.source —
-#   ONTAP preserves serial_number + lun_maps. First-time provision still needs
-#   clone + igroup + map (this script); subsequent refreshes use that overwrite.
+# Refresh options after first provision:
+#   refresh           — PATCH /storage/luns/{uuid} with clone.source to overwrite
+#                       already-mapped LUN data; ONTAP preserves serial_number +
+#                       lun_maps (no host rescan). Requires same-volume LUN pairs.
+#   refresh-recreate  — delete + re-clone FlexClone CG volumes from a newer snapshot.
 #
 # Usage:
 #   ./60-clone-host-map.sh provision        [snapshot_name|latest]
-#   ./60-clone-host-map.sh refresh          [snapshot_name|latest]  # Pure-style (same-volume LUN pairs)
+#   ./60-clone-host-map.sh refresh          [snapshot_name|latest]  # same-volume LUN pairs
 #   ./60-clone-host-map.sh refresh-recreate [snapshot_name|latest]  # delete+reclone FlexClone CG
 #   ./60-clone-host-map.sh map-only                                 # igroup + map existing clones
 #
@@ -39,7 +38,7 @@ usage() {
 Usage: ./60-clone-host-map.sh <mode> [snapshot_name|latest]
 
   provision         Clone CG from an existing snapshot, ensure host group/host, map LUNs
-  refresh           Pure-style: overwrite mapped clone LUN data (keeps serial + maps).
+  refresh           Overwrite mapped clone LUN data in place (keeps serial + maps).
                     Requires CLONE_LUN_PAIRS (source and target must share a volume).
   refresh-recreate  Delete existing clone CG/volumes, re-clone from snapshot, re-map.
                     Use when clones are FlexClone volumes (typical). Set CONFIRM=true.
@@ -260,7 +259,7 @@ map_clone_luns() {
 }
 
 # -----------------------------------------------------------------------------
-# Pure-style refresh: overwrite mapped clone LUN content; keep serial + maps.
+# In-place refresh: overwrite mapped clone LUN content; keep serial + maps.
 # ONTAP requires source + target LUNs in the SAME volume — set CLONE_LUN_PAIRS.
 # For FlexClone volume clones (typical provision path), use refresh-recreate.
 # -----------------------------------------------------------------------------
@@ -268,7 +267,7 @@ refresh_luns() {
   local pairs=() src tgt src_uuid tgt_uuid body resp pair_count=0 all_luns src_vol tgt_vol
 
   [[ -n "${CLONE_LUN_PAIRS:-}" ]] || {
-    echo "ERROR: mode 'refresh' requires CLONE_LUN_PAIRS (Pure-style same-volume overwrite)." >&2
+    echo "ERROR: mode 'refresh' requires CLONE_LUN_PAIRS (same-volume LUN overwrite)." >&2
     echo "       Example:" >&2
     echo "         export CLONE_LUN_PAIRS='/vol/data1/lun_gold:/vol/data1/lun_dev'" >&2
     echo "       For FlexClone CG clones from 'provision', use instead:" >&2
@@ -276,7 +275,7 @@ refresh_luns() {
     exit 1
   }
 
-  echo "==> Pure-style LUN refresh (overwrite data; preserve serial_number + lun_maps)"
+  echo "==> In-place LUN refresh (overwrite data; preserve serial_number + lun_maps)"
   echo "    Note: source LUN must already reflect the desired point-in-time"
   echo "          (snapshot '${SNAP_NAME}' is recorded for audit; overwrite uses live source LUN)."
 
@@ -396,7 +395,7 @@ Next (dev host, first time only):
 Later refreshes:
   # FlexClone volumes (this provision path) — recreate from a newer snapshot:
   CONFIRM=true ./60-clone-host-map.sh refresh-recreate latest
-  # Same-volume gold/dev LUN pairs (Pure-style, no host rescan):
+  # Same-volume gold/dev LUN pairs (in-place overwrite, no host rescan):
   CLONE_LUN_PAIRS='/vol/.../gold:/vol/.../dev' ./60-clone-host-map.sh refresh latest
 EOF
     ;;
