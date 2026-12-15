@@ -44,6 +44,28 @@ export SNAP_ENV="${SNAP_ENV:-prod}"
 export SNAP_DB_NAME="${SNAP_DB_NAME:-ORCL}"
 export SNAP_CHANGE_ID="${SNAP_CHANGE_ID:-chg0000}"
 
+# --- Clone + host mapping (60-clone-host-map.sh) — ASA r2 "More Options" flow ---
+# Automates: use an existing snapshot → clone CG/volumes → new host group or new
+# iSCSI host → LUN map. Refresh mode overwrites already-mapped clone LUN content
+# while preserving serial_number + lun_maps (Pure-style: no host rescan/remap).
+# Ref: https://docs.netapp.com/us-en/asa-r2/manage-data/data-cloning.html
+export CLONE_CG_NAME="${CLONE_CG_NAME:-${ONTAP_CG_NAME}_clone}"
+export CLONE_VOL_PREFIX="${CLONE_VOL_PREFIX:-cl_}"   # prefix applied to cloned volumes
+export CLONE_HOST_OS="${CLONE_HOST_OS:-linux}"       # linux | windows | hpux | ...
+export CLONE_PROTOCOL="${CLONE_PROTOCOL:-iscsi}"     # iscsi | fcp | mixed
+# Host mapping style (ASA r2 System Manager labels):
+#   new_host_group — create/ensure an igroup; add IQNs from CLONE_INITIATORS
+#   new_host       — create/ensure a host igroup named CLONE_HOST_NAME (iSCSI)
+#   existing       — map to an existing igroup (CLONE_HOST_GROUP); optionally add IQNs
+export CLONE_MAP_MODE="${CLONE_MAP_MODE:-new_host_group}"
+export CLONE_HOST_GROUP="${CLONE_HOST_GROUP:-ig_${SNAP_ENV}_${SNAP_DB_NAME}_clone}"
+export CLONE_HOST_NAME="${CLONE_HOST_NAME:-host_${SNAP_ENV}_${SNAP_DB_NAME}_clone}"
+# Space-separated iSCSI IQNs (or WWNs for FC). Required for new_host_group / new_host.
+export CLONE_INITIATORS="${CLONE_INITIATORS:-}"
+# Optional explicit LUN pairs for Pure-style refresh (same volume required by ONTAP):
+#   "source_lun_path:target_lun_path" space-separated. Empty = auto from clone volumes.
+export CLONE_LUN_PAIRS="${CLONE_LUN_PAIRS:-}"
+
 # -----------------------------------------------------------------------------
 # 2) Oracle (only used by scripts that quiesce / recover the database)
 # -----------------------------------------------------------------------------
@@ -102,9 +124,45 @@ _ontap() {
     return 1
   fi
 }
-ontap_get()   { _ontap GET   "$1";        }
-ontap_post()  { _ontap POST  "$1" "$2";   }
-ontap_patch() { _ontap PATCH "$1" "$2";   }
+ontap_get()    { _ontap GET    "$1";        }
+ontap_post()   { _ontap POST   "$1" "$2";   }
+ontap_patch()  { _ontap PATCH  "$1" "$2";   }
+ontap_delete() { _ontap DELETE "$1";        }
+
+# Poll an async ONTAP job until success/failure.  wait_ontap_job <job_uuid>
+wait_ontap_job() {
+  local juuid="$1" state="" i
+  for i in $(seq 1 60); do
+    state="$(ontap_get "/cluster/jobs/${juuid}?ontap_fields=state,message,code" \
+      | jq -r '.body.state // .rawResponse.state // empty')"
+    case "$state" in
+      success) return 0 ;;
+      failure|error)
+        echo "ERROR: ONTAP job ${juuid} failed: $(ontap_get "/cluster/jobs/${juuid}" \
+          | jq -r '.body.message // .rawResponse.message // "unknown"')" >&2
+        return 1 ;;
+    esac
+    sleep 5
+  done
+  echo "ERROR: timed out waiting for ONTAP job ${juuid} (last state=${state:-unknown})." >&2
+  return 1
+}
+
+# If a POST/PATCH response contains a job UUID, wait for it.
+wait_if_job() {
+  local resp="$1" juuid
+  juuid="$(jq -r '.body.job.uuid // .job.uuid // empty' <<<"$resp")"
+  [[ -n "${juuid:-}" ]] || return 0
+  echo "    waiting for job ${juuid} ..."
+  wait_ontap_job "$juuid"
+}
+
+# Resolve an igroup UUID by exact name (empty if not found).
+igroup_uuid() {
+  local name="$1"
+  ontap_get "/protocols/san/igroups?name=${name}&svm.name=${ONTAP_SVM}&ontap_fields=uuid,name&max_records=1000" \
+    | jq -r --arg n "$name" '.body.records[]? | select(.name==$n) | .uuid' | head -n1
+}
 
 # Resolve the Consistency Group UUID by name (empty string if not found).
 cg_uuid() {

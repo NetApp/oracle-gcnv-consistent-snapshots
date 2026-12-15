@@ -118,6 +118,11 @@ Proxy conventions used by the scripts: field selection uses `ontap_fields=` (not
  SCOPE =   │ 50-restore-from-snapshot.sh [name|latest] [scope]        │
  MODEL     │   30/35 → whole      32 → datafiles | split              │
            └──────────────────────────────────────────────────────────┘
+                                     │
+ clone     ┌──────────────────────────────────────────────────────────┐
+ (dev/test)│ 60-clone-host-map.sh  provision | refresh | refresh-recreate │
+           │   existing snap + host group / iSCSI host + LUN map      │
+           └──────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -269,6 +274,36 @@ Cleanup afterward: `DROP TABLE system.rpo_proof PURGE;`
 
 ---
 
+## 6. Clone + host mapping for faster dev/test refreshes (`60`)
+
+Mirrors the ASA r2 System Manager **Clone → More Options** flow ([docs](https://docs.netapp.com/us-en/asa-r2/manage-data/data-cloning.html#clone-storage-units)): use an **existing snapshot**, create a **new host group** or **new iSCSI host**, then map LUNs.
+
+| Mode | When | Host impact |
+| --- | --- | --- |
+| `provision` | First-time clone CG from a snapshot + igroup + LUN map | One-time iSCSI login / multipath |
+| `refresh` | Pure-style overwrite of already-mapped clone LUNs (`CLONE_LUN_PAIRS`; same volume) | **No** rescan — serial + maps preserved |
+| `refresh-recreate` | FlexClone CG refresh: delete + re-clone from a newer snapshot + re-map | May need multipath refresh |
+| `map-only` | Re-map existing clone volumes to the igroup | Usually none if already logged in |
+
+```bash
+# One-time: IQNs for the clone host (ASA r2 "New host group" / "New hosts" + iSCSI)
+export CLONE_INITIATORS="iqn.1994-05.com.redhat:dev-oracle1"
+export CLONE_MAP_MODE=new_host_group   # or new_host | existing
+# optional: CLONE_HOST_GROUP / CLONE_HOST_NAME / CLONE_VOL_PREFIX / CLONE_CG_NAME
+
+./60-clone-host-map.sh provision latest
+
+# Later FlexClone refresh (quiesce clone DB first):
+CONFIRM=true ./60-clone-host-map.sh refresh-recreate latest
+
+# Pure-style (gold + clone LUNs in the SAME volume):
+CLONE_LUN_PAIRS='/vol/data1/lun_gold:/vol/data1/lun_dev' ./60-clone-host-map.sh refresh latest
+```
+
+> **Pure vs NetApp:** Pure refreshes copy snapshot content over the same LUN identity (no device create/delete). NetApp’s equivalent is `PATCH /storage/luns/{uuid}` with `clone.source` (`refresh` mode). FlexClone volume clones from `provision` live on different volumes, so use `refresh-recreate` (or keep gold/dev LUNs co-located for `refresh`).
+
+---
+
 ## Appendix A — Layout relocation (existing databases)
 
 The split model **requires** datafiles isolated on `+DATA`. A default DBCA install multiplexes control/redo across `+DATA`+`+FRA` and puts the SPFILE on `+DATA` — non-compliant. New databases built by this toolkit are already compliant.
@@ -325,6 +360,7 @@ Verify any time: `VERIFY_LAYOUT=true ./20-verify-consistency-group.sh`. Snapshot
 | [`35-crash-consistent-snapshot.sh`](./scripts/35-crash-consistent-snapshot.sh) | Crash-consistent snapshot (non-prod / drills) |
 | [`40-list-snapshots.sh`](./scripts/40-list-snapshots.sh) | List CG **and** per-volume snapshots |
 | [`50-restore-from-snapshot.sh`](./scripts/50-restore-from-snapshot.sh) | Restore + recover + validate (`whole`/`datafiles`/`split`); `VALIDATE=true` adds RMAN block check |
+| [`60-clone-host-map.sh`](./scripts/60-clone-host-map.sh) | Clone CG from existing snapshot + host group/iSCSI host + LUN map; Pure-style `refresh` or FlexClone `refresh-recreate` |
 | [`91-prove-datafile-rpo.sh`](./scripts/91-prove-datafile-rpo.sh) | **Test/validation only** — proof harness for datafile-only RPO (PASS/FAIL). Production recovery uses `50`. |
 
 ## The fine print
