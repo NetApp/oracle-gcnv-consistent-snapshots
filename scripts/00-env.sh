@@ -47,7 +47,7 @@ export SNAP_CHANGE_ID="${SNAP_CHANGE_ID:-chg0000}"
 # --- Clone + host mapping (60-clone-host-map.sh) — ASA r2 "More Options" flow ---
 # Automates: use an existing snapshot → clone CG/volumes → new host group or new
 # iSCSI host → LUN map. Refresh mode overwrites already-mapped clone LUN content
-# while preserving serial_number + lun_maps (Pure-style: no host rescan/remap).
+# while preserving serial_number + lun_maps (no host rescan/remap).
 # Ref: https://docs.netapp.com/us-en/asa-r2/manage-data/data-cloning.html
 export CLONE_CG_NAME="${CLONE_CG_NAME:-${ONTAP_CG_NAME}_clone}"
 export CLONE_VOL_PREFIX="${CLONE_VOL_PREFIX:-cl_}"   # prefix applied to cloned volumes
@@ -62,7 +62,7 @@ export CLONE_HOST_GROUP="${CLONE_HOST_GROUP:-ig_${SNAP_ENV}_${SNAP_DB_NAME}_clon
 export CLONE_HOST_NAME="${CLONE_HOST_NAME:-host_${SNAP_ENV}_${SNAP_DB_NAME}_clone}"
 # Space-separated iSCSI IQNs (or WWNs for FC). Required for new_host_group / new_host.
 export CLONE_INITIATORS="${CLONE_INITIATORS:-}"
-# Optional explicit LUN pairs for Pure-style refresh (same volume required by ONTAP):
+# Optional explicit LUN pairs for in-place refresh (same volume required by ONTAP):
 #   "source_lun_path:target_lun_path" space-separated. Empty = auto from clone volumes.
 export CLONE_LUN_PAIRS="${CLONE_LUN_PAIRS:-}"
 
